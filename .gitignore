@@ -1,0 +1,28 @@
+# Swift build artefacts
+.build/
+.swiftpm/
+.xcdd/
+*.xcodeproj/
+DerivedData/
+*.profraw
+*.profdata
+
+# macOS
+.DS_Store
+
+# Large model weights & generated outputs (regenerate via README instructions)
+weights/*.safetensors
+weights/*.png
+weights/test.jpg
+
+# Python parity reference artefacts (regenerate with parity/python_infer.py)
+parity/*.npy
+parity/*.bin
+parity/*.png
+
+# Editor scratch
+.vscode/
+.idea/
+
+# Per-session scratch the agent generates
+.claude/
