@@ -1,0 +1,273 @@
+//
+//  ContentView.swift
+//  BiRefNetApp
+//
+//  Main SwiftUI window. Left column: controls (variant dropdown, image
+//  picker, dtype, size, Run). Right column: image comparison with a
+//  draggable slider revealing the cutout over the original.
+
+import AppKit
+import MLX
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ContentView: View {
+    @StateObject private var runner = PipelineRunner()
+    @State private var sliderPosition: CGFloat = 0.5
+
+    var body: some View {
+        HSplitView {
+            controls
+                .frame(minWidth: 320, idealWidth: 360, maxWidth: 420)
+                .padding()
+            output
+                .frame(minWidth: 480, idealWidth: 720)
+                .padding()
+        }
+        .frame(minWidth: 880, minHeight: 560)
+    }
+
+    // MARK: - Controls
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("BiRefNet (MLX-Swift)")
+                .font(.title2.bold())
+            Text("Pick a model, pick an image, run.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            GroupBox("Model") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Variant", selection: $runner.variant) {
+                        ForEach(BiRefNetVariant.all) { v in
+                            Text(v.displayName).tag(v)
+                        }
+                    }
+                    .labelsHidden()
+                    Text(runner.variant.note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Repo: \(runner.variant.repoID)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .textSelection(.enabled)
+                }
+                .padding(.vertical, 4)
+            }
+
+            GroupBox("Inference") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Precision", selection: $runner.dtype) {
+                        Text("float16").tag(DType.float16)
+                        Text("float32").tag(DType.float32)
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack {
+                        Text("Resolution")
+                        Spacer()
+                        Stepper(
+                            value: $runner.inputSize, in: 256...3072, step: 64
+                        ) {
+                            Text("\(runner.inputSize) × \(runner.inputSize)")
+                                .monospacedDigit()
+                        }
+                        .labelsHidden()
+                    }
+
+                    Text("Default for this variant: \(runner.variant.defaultSize.width)")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, 4)
+            }
+
+            GroupBox("Image") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(runner.imageURL?.lastPathComponent ?? "No image selected")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(runner.imageURL == nil ? .secondary : .primary)
+                        Spacer()
+                        Button("Choose…") { pickImage() }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Button(action: { Task { await runner.run() } }) {
+                HStack {
+                    if runner.isRunning {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(runner.isRunning ? "Running…" : "Run")
+                        .frame(maxWidth: .infinity)
+                }
+                .padding(.vertical, 4)
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(runner.imageURL == nil || runner.isRunning)
+            .buttonStyle(.borderedProminent)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(runner.status).font(.caption)
+                if runner.isRunning {
+                    ProgressView(value: runner.progress).progressViewStyle(.linear)
+                }
+                if let t = runner.inferenceSeconds, !runner.isRunning {
+                    Text(String(format: "Last inference: %.2f s", t))
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Spacer()
+        }
+    }
+
+    // MARK: - Output
+
+    private var output: some View {
+        Group {
+            if let original = runner.originalImage,
+               let cutout = runner.cutoutImage {
+                ComparisonSliderView(
+                    original: original,
+                    cutout: cutout,
+                    position: $sliderPosition
+                )
+            } else if let original = runner.originalImage {
+                Image(nsImage: original)
+                    .resizable()
+                    .scaledToFit()
+                    .background(checkerboard)
+            } else {
+                ContentUnavailableView(
+                    "Pick an image",
+                    systemImage: "photo.on.rectangle.angled",
+                    description: Text("Selected images appear here.")
+                )
+            }
+        }
+    }
+
+    private var checkerboard: some View {
+        Canvas { context, size in
+            let tile: CGFloat = 16
+            for y in stride(from: 0, to: size.height, by: tile) {
+                for x in stride(from: 0, to: size.width, by: tile) {
+                    let dark = Int((x + y) / tile) % 2 == 0
+                    context.fill(
+                        Path(CGRect(x: x, y: y, width: tile, height: tile)),
+                        with: .color(dark ? .gray.opacity(0.18) : .gray.opacity(0.08))
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - File picker
+
+    private func pickImage() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image, .png, .jpeg, .heic, .tiff, .webP]
+        if panel.runModal() == .OK, let url = panel.url {
+            runner.imageURL = url
+            if let img = NSImage(contentsOf: url) {
+                runner.originalImage = img
+                runner.cutoutImage = nil
+            }
+        }
+    }
+}
+
+// MARK: - Comparison slider view
+
+/// Before/after slider: shows the original image with the cutout image
+/// overlaid up to the slider X position. Drag the divider to compare.
+struct ComparisonSliderView: View {
+    let original: NSImage
+    let cutout: NSImage
+    @Binding var position: CGFloat   // 0…1 across width
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let sliderX = max(0, min(w, position * w))
+
+            ZStack(alignment: .topLeading) {
+                checkerboard
+                    .frame(width: w, height: h)
+
+                Image(nsImage: original)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: w, height: h)
+
+                Image(nsImage: cutout)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: w, height: h)
+                    .mask(
+                        // Right of slider = cutout visible.
+                        HStack(spacing: 0) {
+                            Color.clear.frame(width: sliderX)
+                            Color.white
+                        }
+                    )
+
+                // Divider line.
+                Rectangle()
+                    .fill(Color.white)
+                    .frame(width: 2, height: h)
+                    .position(x: sliderX, y: h / 2)
+
+                // Drag handle.
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 28, height: 28)
+                    .overlay(
+                        Circle().stroke(Color.black.opacity(0.3), lineWidth: 1)
+                    )
+                    .overlay(
+                        HStack(spacing: 2) {
+                            Image(systemName: "chevron.left")
+                            Image(systemName: "chevron.right")
+                        }
+                        .font(.caption2.bold())
+                        .foregroundStyle(.gray)
+                    )
+                    .position(x: sliderX, y: h / 2)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        position = max(0, min(1, value.location.x / w))
+                    }
+            )
+        }
+    }
+
+    private var checkerboard: some View {
+        Canvas { context, size in
+            let tile: CGFloat = 16
+            for y in stride(from: 0, to: size.height, by: tile) {
+                for x in stride(from: 0, to: size.width, by: tile) {
+                    let dark = Int((x + y) / tile) % 2 == 0
+                    context.fill(
+                        Path(CGRect(x: x, y: y, width: tile, height: tile)),
+                        with: .color(dark ? .gray.opacity(0.18) : .gray.opacity(0.08))
+                    )
+                }
+            }
+        }
+    }
+}

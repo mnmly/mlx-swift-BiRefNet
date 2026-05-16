@@ -2,10 +2,15 @@
 .build/
 .swiftpm/
 .xcdd/
-*.xcodeproj/
 DerivedData/
 *.profraw
 *.profdata
+
+# Track Xcode project files for examples (so the demo can be cloned + opened),
+# but skip per-user state.
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
 
 # macOS
 .DS_Store

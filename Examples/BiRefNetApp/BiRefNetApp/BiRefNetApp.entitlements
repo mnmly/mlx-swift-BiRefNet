@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+        The demo needs:
+        - the network (HuggingFace model download)
+        - read/write to ~/.cache/huggingface/ (weight cache)
+        - read access to whatever image the user picks via NSOpenPanel
+
+        With sandbox enabled the safest combination is:
+        - network.client = true               → HF resolve URL
+        - files.user-selected.read-write      → NSOpenPanel image
+        - app-sandbox = false                 → arbitrary ~/.cache access
+
+        If you want to keep the sandbox on, replace `app-sandbox` with `true`
+        and the cache path with the app container
+        (`~/Library/Containers/<bundle-id>/Data/.cache/huggingface/`).
+    -->
+    <key>com.apple.security.app-sandbox</key>
+    <false/>
+
+    <key>com.apple.security.network.client</key>
+    <true/>
+
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+</dict>
+</plist>

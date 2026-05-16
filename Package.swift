@@ -33,6 +33,7 @@ let package = Package(
         .executableTarget(
             name: "Convert",
             dependencies: mlxDeps + [
+                "MLXBiRefNet",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "Sources/Convert"
