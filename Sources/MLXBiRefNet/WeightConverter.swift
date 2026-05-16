@@ -42,8 +42,26 @@ public enum BiRefNetWeights {
         verbose: Bool = false,
         progress: ((Double) -> Void)? = nil
     ) throws -> ConversionStats {
-        Device.setDefault(device: .cpu)
+        // Conversion is pure file I/O + reshape + cast and must NOT pin the
+        // GPU. Use the scoped form so the rest of the process keeps its
+        // existing default device — otherwise an in-process caller (the
+        // demo app) would silently switch to CPU after conversion and the
+        // custom Metal kernel would refuse to dispatch later
+        // ("[metal_kernel] Only supports the GPU").
+        try Device.withDefaultDevice(.cpu) {
+            try convertInner(
+                inputURL: inputURL, outputURL: outputURL,
+                dtype: dtype, verbose: verbose, progress: progress)
+        }
+    }
 
+    private static func convertInner(
+        inputURL: URL,
+        outputURL: URL,
+        dtype: DType,
+        verbose: Bool,
+        progress: ((Double) -> Void)?
+    ) throws -> ConversionStats {
         let raw = try MLX.loadArrays(url: inputURL)
 
         var converted: [String: MLXArray] = [:]

@@ -16,7 +16,7 @@ public func windowPartition(_ x: MLXArray, windowSize ws: Int) -> MLXArray {
     return v
 }
 
-/// Inverse of ``windowPartition``. `(numWindows*B, ws, ws, C) -> (B, H, W, C)`.
+/// Inverse of ``windowPartition(_:windowSize:)``. `(numWindows*B, ws, ws, C) -> (B, H, W, C)`.
 @inlinable
 public func windowReverse(_ windows: MLXArray, windowSize ws: Int, H: Int, W: Int) -> MLXArray {
     let C = windows.dim(-1)

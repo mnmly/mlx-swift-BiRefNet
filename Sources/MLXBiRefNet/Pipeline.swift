@@ -139,6 +139,11 @@ extension BiRefNetPipeline {
     ///   - dtype: working precision; defaults to `.float16` (the right
     ///            default for an attention/conv-heavy model on Apple
     ///            Silicon — see fast-mlx skill notes).
+    ///   - config: model configuration; defaults to
+    ///             ``BiRefNetConfig/swinLargeDefault`` which matches the
+    ///             flagship `ZhengPeng7/BiRefNet` checkpoint. Override
+    ///             when loading a variant (e.g. `_lite` with `.swinV1T`,
+    ///             or a 2K HR variant with `inputSize = (2048, 2048)`).
     public static func fromPretrained(
         _ path: String,
         dtype: DType = .float16,

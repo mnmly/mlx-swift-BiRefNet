@@ -65,16 +65,20 @@ struct ContentView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("Resolution")
                         Spacer()
+                        Text("\(runner.inputSize) × \(runner.inputSize)")
+                            .monospacedDigit()
+                            .frame(minWidth: 100, alignment: .trailing)
                         Stepper(
-                            value: $runner.inputSize, in: 256...3072, step: 64
-                        ) {
-                            Text("\(runner.inputSize) × \(runner.inputSize)")
-                                .monospacedDigit()
-                        }
+                            "",
+                            value: $runner.inputSize,
+                            in: 256...3072,
+                            step: 64
+                        )
                         .labelsHidden()
+                        .fixedSize()
                     }
 
                     Text("Default for this variant: \(runner.variant.defaultSize.width)")
@@ -189,8 +193,11 @@ struct ContentView: View {
 
 // MARK: - Comparison slider view
 
-/// Before/after slider: shows the original image with the cutout image
-/// overlaid up to the slider X position. Drag the divider to compare.
+/// Before/after slider: shows the original image on the left of the slider
+/// and the subject-cutout (over a checkerboard) on the right. Drag the
+/// handle to scrub. macOS-specific: the gesture lives on a transparent
+/// overlay `Rectangle` at the top of the ZStack so the hit-test doesn't
+/// get swallowed by the scaled-to-fit Images underneath.
 struct ComparisonSliderView: View {
     let original: NSImage
     let cutout: NSImage
@@ -198,38 +205,46 @@ struct ComparisonSliderView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
+            let w = max(1, geo.size.width)
+            let h = max(1, geo.size.height)
             let sliderX = max(0, min(w, position * w))
 
             ZStack(alignment: .topLeading) {
+                // 1. Checkerboard backdrop (visible wherever the cutout is
+                //    transparent or the original is hidden).
                 checkerboard
                     .frame(width: w, height: h)
 
+                // 2. ORIGINAL — visible on the LEFT of the slider only.
                 Image(nsImage: original)
                     .resizable()
                     .scaledToFit()
                     .frame(width: w, height: h)
+                    .mask(alignment: .leading) {
+                        Rectangle()
+                            .frame(width: sliderX, height: h)
+                    }
 
+                // 3. CUTOUT — visible on the RIGHT of the slider only. The
+                //    cutout has alpha; transparent pixels reveal the
+                //    checkerboard underneath so the user sees the actual
+                //    background-removal result.
                 Image(nsImage: cutout)
                     .resizable()
                     .scaledToFit()
                     .frame(width: w, height: h)
-                    .mask(
-                        // Right of slider = cutout visible.
-                        HStack(spacing: 0) {
-                            Color.clear.frame(width: sliderX)
-                            Color.white
-                        }
-                    )
+                    .mask(alignment: .trailing) {
+                        Rectangle()
+                            .frame(width: w - sliderX, height: h)
+                    }
 
-                // Divider line.
+                // 4. Divider line + drag handle.
                 Rectangle()
                     .fill(Color.white)
                     .frame(width: 2, height: h)
                     .position(x: sliderX, y: h / 2)
+                    .allowsHitTesting(false)
 
-                // Drag handle.
                 Circle()
                     .fill(Color.white)
                     .frame(width: 28, height: 28)
@@ -245,14 +260,22 @@ struct ComparisonSliderView: View {
                         .foregroundStyle(.gray)
                     )
                     .position(x: sliderX, y: h / 2)
+                    .allowsHitTesting(false)
+
+                // 5. Transparent hit-test overlay carrying the drag gesture.
+                //    Lives on top of everything else so the gesture wins
+                //    over the Images' default hit testing.
+                Rectangle()
+                    .fill(Color.clear)
+                    .contentShape(Rectangle())
+                    .frame(width: w, height: h)
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                            .onChanged { value in
+                                position = max(0, min(1, value.location.x / w))
+                            }
+                    )
             }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        position = max(0, min(1, value.location.x / w))
-                    }
-            )
         }
     }
 

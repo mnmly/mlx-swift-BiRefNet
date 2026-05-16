@@ -17,11 +17,13 @@ import MLXBiRefNet
 public enum WeightCacheError: Error, LocalizedError {
     case httpError(Int)
     case downloadFailed(String)
+    case missingExpectedFile
 
     public var errorDescription: String? {
         switch self {
         case .httpError(let code): return "HTTP \(code) downloading weights"
         case .downloadFailed(let msg): return "Download failed: \(msg)"
+        case .missingExpectedFile: return "Downloaded file went missing before move"
         }
     }
 }
@@ -119,53 +121,124 @@ public final class WeightCache {
     // MARK: - HTTP downloader
 
     /// Stream a file from `remote` to `local`, reporting fractional progress.
+    ///
+    /// Uses `URLSessionDownloadTask` with a delegate. The naive approach of
+    /// iterating `URLSession.AsyncBytes` byte-by-byte (`for try await byte
+    /// in asyncBytes`) is unusably slow for ≥100 MB files because every
+    /// iteration is an async-await context switch — millions of them per
+    /// second of wall clock, no real throughput, no bytes written to disk
+    /// in any reasonable time.
     private static func downloadFile(
         from remote: URL,
         to local: URL,
         progress: @MainActor @escaping (Double) -> Void
     ) async throws {
-        let (asyncBytes, response) = try await URLSession.shared.bytes(from: remote)
-        guard let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode)
-        else {
-            throw WeightCacheError.httpError((response as? HTTPURLResponse)?.statusCode ?? -1)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let delegate = DownloadDelegate(
+                destination: local,
+                progress: progress,
+                continuation: continuation
+            )
+            // The delegate is retained by the session; the session is
+            // retained by the running download task. We keep no extra
+            // reference here.
+            let config = URLSessionConfiguration.default
+            config.allowsExpensiveNetworkAccess = true
+            config.waitsForConnectivity = true
+            let session = URLSession(configuration: config,
+                                     delegate: delegate,
+                                     delegateQueue: nil)
+            let request = URLRequest(url: remote)
+            session.downloadTask(with: request).resume()
         }
-        let total = http.expectedContentLength
-        let tmp = local.appendingPathExtension("part")
-        FileManager.default.createFile(atPath: tmp.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: tmp)
-        defer { try? handle.close() }
+    }
+}
 
-        var written: Int64 = 0
-        var buffer = Data()
-        buffer.reserveCapacity(1 << 20)
-        var lastReport = Date(timeIntervalSince1970: 0)
+// MARK: - URLSession download delegate
 
-        for try await byte in asyncBytes {
-            buffer.append(byte)
-            if buffer.count >= 1 << 20 {
-                try handle.write(contentsOf: buffer)
-                written += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                let now = Date()
-                if total > 0 && now.timeIntervalSince(lastReport) > 0.05 {
-                    let frac = min(1.0, Double(written) / Double(total))
-                    await MainActor.run { progress(frac) }
-                    lastReport = now
-                }
+private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
+
+    let destination: URL
+    let progress: @MainActor (Double) -> Void
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var hasResumed = false
+
+    init(
+        destination: URL,
+        progress: @MainActor @escaping (Double) -> Void,
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        self.destination = destination
+        self.progress = progress
+        self.continuation = continuation
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let frac = max(0, min(1, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        Task { @MainActor in self.progress(frac) }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        // `location` is a temp file the system will delete once this
+        // delegate method returns. Move it to its final home synchronously.
+        do {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
             }
+            try FileManager.default.moveItem(at: location, to: destination)
+            Task { @MainActor in self.progress(1.0) }
+            resume(throwing: nil)
+        } catch {
+            resume(throwing: error)
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            written += Int64(buffer.count)
-        }
-        try handle.close()
+        session.finishTasksAndInvalidate()
+    }
 
-        // Atomic rename so a half-written file never wins.
-        if FileManager.default.fileExists(atPath: local.path) {
-            try FileManager.default.removeItem(at: local)
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        // Successful downloads also pass through `didCompleteWithError` with
+        // error == nil, but we've already resumed in `didFinishDownloadingTo`.
+        // If we get an error here (e.g. transport failure, HTTP 4xx/5xx with
+        // no body), we need to resume.
+        if let error {
+            resume(throwing: error)
+            session.invalidateAndCancel()
+            return
         }
-        try FileManager.default.moveItem(at: tmp, to: local)
-        await MainActor.run { progress(1.0) }
+        // Reject non-2xx responses (HF returns 404 / 403 / 5xx as the final
+        // status without a body so the download task "succeeds" with an
+        // empty file otherwise).
+        if let http = task.response as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            resume(throwing: WeightCacheError.httpError(http.statusCode))
+            // Clean up the empty destination file we may have created.
+            try? FileManager.default.removeItem(at: destination)
+            session.invalidateAndCancel()
+        }
+    }
+
+    private func resume(throwing error: Error?) {
+        guard !hasResumed else { return }
+        hasResumed = true
+        if let error {
+            continuation?.resume(throwing: error)
+        } else {
+            continuation?.resume(returning: ())
+        }
+        continuation = nil
     }
 }
