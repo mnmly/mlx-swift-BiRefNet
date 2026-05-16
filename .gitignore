@@ -24,6 +24,11 @@ weights/test.jpg
 # Bundled JSON metadata is fine to track; the 27 MB safetensors is not.
 Tests/Fixtures/*.safetensors
 
+# DocC static-site build output (regenerate via `Scripts/build_docs.sh`).
+# If you switch to gh-pages-from-`/docs/`, drop this entry and check the
+# folder in.
+/docs/
+
 # Editor scratch
 .vscode/
 .idea/
