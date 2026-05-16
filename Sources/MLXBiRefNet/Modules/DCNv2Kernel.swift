@@ -132,6 +132,136 @@ nonisolated(unsafe) private let bilinearGatherKernel: MLXFast.MLXFastKernel = {
     )
 }()
 
+// MARK: - Fused kernel (experiment)
+
+/// Fully fused DCN forward: bilinear gather + per-pixel dot-product against
+/// all `Cout` weights, all in one kernel, with gathered values living in
+/// threadgroup memory instead of round-tripping through global memory.
+///
+/// Layout: one threadgroup per spatial output pixel `(b, h, w)`. The
+/// threadgroup cooperatively gathers the `K * Cin` deformed samples into
+/// threadgroup memory (so each bilinear sample is computed once, not 256
+/// times once per output channel). Each thread then computes
+/// `OUT_PER_THREAD` consecutive `Cout` output channels by reading those
+/// `K · Cin` values and the corresponding weight row from global memory.
+///
+/// Template params: `T` (element type), `KH`, `KW`, `PAD`, `KCIN` (= K·Cin),
+/// `COUT`, and `TG_SIZE` (threads per group). `OUT_PER_THREAD = COUT / TG_SIZE`.
+///
+/// **Caveats**: without `simdgroup_matrix`, the matmul throughput is below
+/// MLX's tuned matmul, so this is competitive only when the matmul cost
+/// saved from skipping the global gather roundtrip outweighs the slower
+/// per-thread MAC loop. See `useFusedKernel` for the dispatch heuristic.
+private let dcnFusedSource = """
+    threadgroup T tg_gathered[KCIN];
+
+    int B    = input_shape[0];
+    int Hi   = input_shape[1];
+    int Wi   = input_shape[2];
+    int Cin  = input_shape[3];
+
+    int wo  = (int) threadgroup_position_in_grid.x;
+    int ho  = (int) threadgroup_position_in_grid.y;
+    int b   = (int) threadgroup_position_in_grid.z;
+    int tid = (int) thread_position_in_threadgroup.x;
+
+    // ── Phase 1: cooperative bilinear gather into threadgroup memory ────
+    // tg_gathered[k * Cin + ci] = mask[k] * bilinear(input, dy_k, dx_k, ci)
+    int K = KH * KW;
+    int offsetBase = ((b * Hi + ho) * Wi + wo) * (2 * K);
+    int maskBase   = ((b * Hi + ho) * Wi + wo) * K;
+
+    for (int idx = tid; idx < KCIN; idx += TG_SIZE) {
+        int ci = idx % Cin;
+        int k  = idx / Cin;
+        int ky = k / KW;
+        int kx = k % KW;
+
+        float dy = (float) offset[offsetBase + 2 * k + 0];
+        float dx = (float) offset[offsetBase + 2 * k + 1];
+        T     m  = mask[maskBase + k];
+
+        float sy = float(ho - PAD + ky) + dy;
+        float sx = float(wo - PAD + kx) + dx;
+
+        int y0 = (int) floor(sy);
+        int x0 = (int) floor(sx);
+        int y1 = y0 + 1;
+        int x1 = x0 + 1;
+
+        T wy1 = T(sy - float(y0));
+        T wx1 = T(sx - float(x0));
+        T wy0 = T(1.0) - wy1;
+        T wx0 = T(1.0) - wx1;
+
+        T c00 = wy0 * wx0;
+        T c01 = wy0 * wx1;
+        T c10 = wy1 * wx0;
+        T c11 = wy1 * wx1;
+
+        bool inY0 = (y0 >= 0 && y0 < Hi);
+        bool inY1 = (y1 >= 0 && y1 < Hi);
+        bool inX0 = (x0 >= 0 && x0 < Wi);
+        bool inX1 = (x1 >= 0 && x1 < Wi);
+
+        int rowStride   = Wi * Cin;
+        int batchStride = Hi * rowStride;
+        int base = b * batchStride;
+
+        T s = T(0);
+        if (inY0 && inX0) s += c00 * input[base + y0 * rowStride + x0 * Cin + ci];
+        if (inY0 && inX1) s += c01 * input[base + y0 * rowStride + x1 * Cin + ci];
+        if (inY1 && inX0) s += c10 * input[base + y1 * rowStride + x0 * Cin + ci];
+        if (inY1 && inX1) s += c11 * input[base + y1 * rowStride + x1 * Cin + ci];
+
+        tg_gathered[idx] = s * m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ── Phase 2: per-thread dot-product against Cout weight rows ────────
+    // Each thread handles OUT_PER_THREAD consecutive Cout channels.
+    const int OUT_PER_THREAD = COUT / TG_SIZE;
+    int co_base = tid * OUT_PER_THREAD;
+    int outBase = ((b * Hi + ho) * Wi + wo) * COUT + co_base;
+
+    for (int oc = 0; oc < OUT_PER_THREAD; ++oc) {
+        int co = co_base + oc;
+        int wBase = co * KCIN;
+        T acc = T(0);
+        for (int j = 0; j < KCIN; ++j) {
+            acc += tg_gathered[j] * weight[wBase + j];
+        }
+        output[outBase + oc] = acc;
+    }
+    """
+
+nonisolated(unsafe) private let dcnFusedKernel: MLXFast.MLXFastKernel = {
+    MLXFast.metalKernel(
+        name: "dcnv2_fused",
+        inputNames: ["input", "offset", "mask", "weight"],
+        outputNames: ["output"],
+        source: dcnFusedSource
+    )
+}()
+
+/// Dispatch heuristic for the fused kernel.
+///
+/// **Currently always returns `false`**: an unfused gather + MLX matmul is
+/// faster end-to-end than the fused kernel below, because MLX matmul hits
+/// ~27 TFLOPS fp16 (MPSGraph tile cores) on the largest DCN shape, while
+/// the per-thread MAC loop in our fused kernel tops out around 5 TFLOPS.
+/// The gather → matmul global-memory roundtrip we save (~3 ms / largest
+/// call) doesn't make up for the slower inner loop.
+///
+/// The kernel source + dispatch are kept in the file as a starting point
+/// for a future tiled `simdgroup_matrix` rewrite — see `PERF_NOTES.md`.
+/// Flip this to `true` (and pick a real heuristic) once the kernel uses
+/// matrix cores.
+@inlinable
+func useFusedKernel(B: Int, H: Int, W: Int, K: Int, Cin: Int, Cout: Int, dtypeBytes: Int) -> Bool {
+    return false
+}
+
 // MARK: - Public DCN forward
 
 /// Forward modulated-deformable-conv. Inputs are NHWC float arrays.
@@ -165,6 +295,37 @@ public func deformConv2dForward(
     let kH = kernelSize.0
     let kW = kernelSize.1
     let K = kH * kW
+    let dtypeBytes = (input.dtype == .float32) ? 4 : 2
+
+    // Heuristic dispatch: large-shape DCNs go through the fused kernel
+    // (avoids gather → matmul global-memory roundtrip); small-shape DCNs
+    // stay on the gather + MLX matmul path (better matmul throughput).
+    if useFusedKernel(B: B, H: H, W: W, K: K, Cin: Cin, Cout: Cout,
+                      dtypeBytes: dtypeBytes) {
+        let tgSize: Int = (Cout % 256 == 0) ? 256 : 128
+        // MLX grid is total threads, threadgroups_per_grid = grid / threadGroup.
+        // We want one threadgroup per (b, h, w) spatial pixel; multiply the X
+        // dimension by `tgSize` so threadgroups_per_grid.x == W.
+        let grid = (W * tgSize, H, B)
+        let group = (tgSize, 1, 1)
+        let outs = dcnFusedKernel(
+            [input, offset, mask, weight.reshaped([Cout, K * Cin])],
+            template: [
+                ("T", input.dtype),
+                ("KH", kH),
+                ("KW", kW),
+                ("PAD", padding),
+                ("KCIN", K * Cin),
+                ("COUT", Cout),
+                ("TG_SIZE", tgSize),
+            ],
+            grid: grid,
+            threadGroup: group,
+            outputShapes: [[B, H, W, Cout]],
+            outputDTypes: [input.dtype]
+        )
+        return outs[0]
+    }
 
     // ── Step 1: bilinear gather + modulator fuse ────────────────────────
     // Output: (B, H, W, K, Cin), flat-indexed as one buffer.

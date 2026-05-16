@@ -109,6 +109,40 @@ These are all "diminishing-returns territory" — fp32 already beats Torch
 and fp16 is within 2× — so this is no longer a blocking gate failure.
 The port is shippable.
 
+## Failed experiment: naive fused gather+matmul kernel
+
+After landing gather + matmul + dual-stream encoder, we tried fusing the
+gather and matmul into one Metal kernel that keeps the gathered values
+in threadgroup memory and computes the matmul per-thread instead of
+routing through MLX. Hypothesis: avoiding the global-memory roundtrip on
+the ~400 MB intermediate would save 2-3 ms per large DCN call × 20 calls
+= 40-60 ms.
+
+The implementation is in `Sources/MLXBiRefNet/Modules/DCNv2Kernel.swift`,
+gated behind `useFusedKernel()`, currently hardcoded to return `false`.
+With the kernel enabled and correctness verified against the parity
+fixture, the numbers regressed:
+
+```
+Swift fp16 inference-only:  0.261 s → 0.323 s   (62 ms slower)
+Swift fp32 inference-only:  0.302 s → 0.406 s   (104 ms slower)
+```
+
+Why: the per-thread MAC loop tops out around 5 TFLOPS fp16 on Apple GPU,
+while MLX's matmul (MPSGraph-backed) hits ~27 TFLOPS on the same shape
+because it uses tile cores (`simdgroup_matrix`). The matmul slowdown
+dominates the gather-roundtrip savings. The kernel source is kept in
+the file as a starting point for a future `simdgroup_matrix` rewrite —
+see "Proposed follow-up" below.
+
+Side-lesson worth recording: an earlier broken version of this kernel
+appeared to give a 12 ms win because the grid math was wrong (only
+`wo == 0` received any output, the other 255/256 of the result tensor
+was uninitialised garbage). The parity fixture test caught it
+immediately — meanAbs jumped from 5e-3 to 5.9e-1. The release-deliverables
+parity test pays for itself the first time a perf change quietly breaks
+the model.
+
 ## Obvious wins — verified
 
 Per the skill's checklist:
