@@ -32,7 +32,16 @@ import MLXFast
 
 // MARK: - Bilinear gather kernel
 
-/// Source of the bilinear-gather kernel. Template params: `KH`, `KW`, `PAD`.
+/// Source of the bilinear-gather kernel.
+///
+/// Template params:
+/// - `T`     — element type (set to the input dtype). When fp16, the kernel
+///             compiles with `half` reads and accumulators so we actually hit
+///             Apple GPU's 2× fp16 throughput. The previous version cast
+///             everything to `float` internally and left fp16 perf on the
+///             floor (decoder share didn't shrink at all when switching
+///             from fp32 to fp16 — see PERF_NOTES.md).
+/// - `KH`, `KW`, `PAD` — kernel size and padding constants.
 ///
 /// Each thread handles ONE element of the output `(B, H, W, K, Cin)` tensor,
 /// where `K = KH·KW`. The thread:
@@ -44,6 +53,11 @@ import MLXFast
 ///
 /// The mask multiplication is fused into the gather so the matmul that
 /// follows can be a plain GEMM without an extra elementwise step.
+///
+/// **Precision note:** the bilinear weights and sample sum are kept in
+/// `T` to extract fp16 throughput. The 4-term sum of `T`-precision corner
+/// reads is numerically safe even at fp16 (each term is `c · x` with
+/// `c ∈ [0, 1]`).
 private let bilinearGatherSource = """
     uint elem = thread_position_in_grid.x;
 
@@ -52,9 +66,6 @@ private let bilinearGatherSource = """
     int Wi   = input_shape[2];
     int Cin  = input_shape[3];
 
-    // The output tensor shape is (B, H, W, K, Cin). Since the bilinear gather
-    // operates at the same spatial resolution as the input (stride=1), the
-    // output H/W equals input H/W. We encode K as a template constant.
     int K = KH * KW;
     int total = B * Hi * Wi * K * Cin;
     if ((int)elem >= total) return;
@@ -68,12 +79,13 @@ private let bilinearGatherSource = """
     int ky = k / KW;
     int kx = k % KW;
 
-    // Sample location (input-space, before clipping).
+    // Sample location (input-space, before clipping). Coordinate arithmetic
+    // stays float — small fixed cost, avoids fp16 range issues at large H/W.
     int offsetBase = ((b * Hi + ho) * Wi + wo) * (2 * K) + 2 * k;
     int maskBase   = ((b * Hi + ho) * Wi + wo) * K + k;
     float dy = (float) offset[offsetBase + 0];
     float dx = (float) offset[offsetBase + 1];
-    float m  = (float) mask  [maskBase];
+    T     m  = mask[maskBase];
 
     float sy = float(ho - PAD + ky) + dy;
     float sx = float(wo - PAD + kx) + dx;
@@ -83,15 +95,15 @@ private let bilinearGatherSource = """
     int y1 = y0 + 1;
     int x1 = x0 + 1;
 
-    float wy1 = sy - float(y0);
-    float wx1 = sx - float(x0);
-    float wy0 = 1.0 - wy1;
-    float wx0 = 1.0 - wx1;
+    T wy1 = T(sy - float(y0));
+    T wx1 = T(sx - float(x0));
+    T wy0 = T(1.0) - wy1;
+    T wx0 = T(1.0) - wx1;
 
-    float c00 = wy0 * wx0;
-    float c01 = wy0 * wx1;
-    float c10 = wy1 * wx0;
-    float c11 = wy1 * wx1;
+    T c00 = wy0 * wx0;
+    T c01 = wy0 * wx1;
+    T c10 = wy1 * wx0;
+    T c11 = wy1 * wx1;
 
     bool inY0 = (y0 >= 0 && y0 < Hi);
     bool inY1 = (y1 >= 0 && y1 < Hi);
@@ -102,11 +114,11 @@ private let bilinearGatherSource = """
     int batchStride = Hi * rowStride;
     int base = b * batchStride;
 
-    float s = 0.0;
-    if (inY0 && inX0) s += c00 * (float) input[base + y0 * rowStride + x0 * Cin + ci];
-    if (inY0 && inX1) s += c01 * (float) input[base + y0 * rowStride + x1 * Cin + ci];
-    if (inY1 && inX0) s += c10 * (float) input[base + y1 * rowStride + x0 * Cin + ci];
-    if (inY1 && inX1) s += c11 * (float) input[base + y1 * rowStride + x1 * Cin + ci];
+    T s = T(0);
+    if (inY0 && inX0) s += c00 * input[base + y0 * rowStride + x0 * Cin + ci];
+    if (inY0 && inX1) s += c01 * input[base + y0 * rowStride + x1 * Cin + ci];
+    if (inY1 && inX0) s += c10 * input[base + y1 * rowStride + x0 * Cin + ci];
+    if (inY1 && inX1) s += c11 * input[base + y1 * rowStride + x1 * Cin + ci];
 
     output[elem] = s * m;
     """
@@ -163,6 +175,7 @@ public func deformConv2dForward(
     let gatherOut = bilinearGatherKernel(
         [input, offset, mask],
         template: [
+            ("T", input.dtype),
             ("KH", kH),
             ("KW", kW),
             ("PAD", padding),
