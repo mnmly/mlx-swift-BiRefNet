@@ -1,0 +1,23 @@
+{
+  "model_id": "ZhengPeng7/BiRefNet",
+  "image_path": "/Users/mnmly/Development-local/GitHub/swift/mlx-swift-BiRefNet/weights/test.jpg",
+  "source_height": 1598,
+  "source_width": 1600,
+  "model_size": 1024,
+  "torch_dtype": "float32",
+  "norm_mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "norm_std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "input_layout": "NHWC, float32, ImageNet-normalised",
+  "output_keys": [
+    "output.mask",
+    "output.mask_source"
+  ]
+}

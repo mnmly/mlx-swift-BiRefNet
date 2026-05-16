@@ -4,16 +4,19 @@ import ImageIO
 import MLX
 @testable import MLXBiRefNet
 
+// These tests are env-var-driven (matches ParityFixtureTests). Set
+//   BIREFNET_WEIGHTS=/abs/path/to/birefnet-mlx.safetensors
+// (prefix with TEST_RUNNER_ when launching via xcodebuild test).
+
 final class WeightLoadingTests: XCTestCase {
 
-    /// Exercises real-weight loading. Skipped automatically if the converted
-    /// safetensors isn't present (the file is too large to ship with the repo).
+    /// Exercises real-weight loading. Skipped automatically if `BIREFNET_WEIGHTS`
+    /// (or `TEST_RUNNER_BIREFNET_WEIGHTS` under `xcodebuild test`) isn't set.
     func testLoadConvertedWeights() throws {
-        let weightsURL = Self.weightsURL()
-        guard FileManager.default.fileExists(atPath: weightsURL.path) else {
-            throw XCTSkip("Converted weights not found at \(weightsURL.path).")
+        guard let weightsPath = ProcessInfo.processInfo.environment["BIREFNET_WEIGHTS"] else {
+            throw XCTSkip("Set BIREFNET_WEIGHTS to enable.")
         }
-
+        let weightsURL = URL(fileURLWithPath: weightsPath)
         let model = BiRefNet()
         try model.loadWeights(url: weightsURL, dtype: .float32, strict: true)
     }
@@ -25,21 +28,22 @@ final class WeightLoadingTests: XCTestCase {
     /// either confidently foreground or confidently background, with very few
     /// in the mid-band. A broken port collapses this property.
     func testEndToEndDistributionalParity() throws {
-        let weightsURL = Self.weightsURL()
-        let imageURL = Self.repoRoot().appendingPathComponent("weights/test.jpg")
-        guard FileManager.default.fileExists(atPath: weightsURL.path),
-              FileManager.default.fileExists(atPath: imageURL.path)
+        guard
+            let weightsPath = ProcessInfo.processInfo.environment["BIREFNET_WEIGHTS"],
+            let imagePath = ProcessInfo.processInfo.environment["BIREFNET_TEST_IMAGE"]
         else {
-            throw XCTSkip("Run the converter + place a test.jpg in weights/.")
+            throw XCTSkip("Set BIREFNET_WEIGHTS + BIREFNET_TEST_IMAGE to enable.")
         }
+        let weightsURL = URL(fileURLWithPath: weightsPath)
+        let imageURL = URL(fileURLWithPath: imagePath)
 
-        let model = BiRefNet()
-        try model.loadWeights(url: weightsURL, dtype: .float16, strict: true)
-
+        // Build via the public pipeline API — same path users hit.
+        let pipeline = try BiRefNetPipeline.fromPretrained(weightsURL.path, dtype: .float16)
         guard let img = loadCGImage(url: imageURL) else {
-            return XCTFail("loadCGImage failed")
+            return XCTFail("loadCGImage failed for \(imagePath)")
         }
-        let mask = try model.segment(img)
+        let prediction = pipeline(img)
+        let mask = try prediction.maskCGImage()
 
         // Pull bytes out of the CGImage so we can do statistics on it.
         let W = mask.width
@@ -78,17 +82,4 @@ final class WeightLoadingTests: XCTestCase {
             "mid-band too large: \(midFrac) — mask is fuzzy, possible numerical drift")
     }
 
-    /// Resolve `<repo>/weights/birefnet-mlx.safetensors` regardless of where
-    /// xctest's cwd ends up.
-    static func weightsURL() -> URL {
-        repoRoot().appendingPathComponent("weights/birefnet-mlx.safetensors")
-    }
-
-    static func repoRoot() -> URL {
-        // Tests/MLXBiRefNetTests/WeightLoadingTests.swift → up 3 levels.
-        let here = URL(fileURLWithPath: #filePath)
-        return here.deletingLastPathComponent()
-                   .deletingLastPathComponent()
-                   .deletingLastPathComponent()
-    }
 }

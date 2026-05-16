@@ -18,6 +18,7 @@ let package = Package(
         .library(name: "MLXBiRefNet", targets: ["MLXBiRefNet"]),
         .executable(name: "birefnet-convert", targets: ["Convert"]),
         .executable(name: "birefnet-cli", targets: ["BiRefNetCLI"]),
+        .executable(name: "birefnet-bench", targets: ["BiRefNetBench"]),
     ],
     dependencies: [
         .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.31.3"),
@@ -43,6 +44,14 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "Sources/BiRefNetCLI"
+        ),
+        .executableTarget(
+            name: "BiRefNetBench",
+            dependencies: [
+                "MLXBiRefNet",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "Tools/birefnet-bench"
         ),
         .testTarget(
             name: "MLXBiRefNetTests",

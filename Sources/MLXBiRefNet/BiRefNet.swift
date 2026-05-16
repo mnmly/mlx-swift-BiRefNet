@@ -14,9 +14,9 @@ public final class BiRefNet: Module {
 
     public let config: BiRefNetConfig
 
-    @ModuleInfo(key: "bb") var bb: SwinTransformer
-    @ModuleInfo(key: "squeeze_module") var squeezeModule: [BasicDecBlk]
-    @ModuleInfo(key: "decoder") var decoder: BiRefNetDecoder
+    @ModuleInfo(key: "bb") public var bb: SwinTransformer
+    @ModuleInfo(key: "squeeze_module") public var squeezeModule: [BasicDecBlk]
+    @ModuleInfo(key: "decoder") public var decoder: BiRefNetDecoder
 
     public init(config: BiRefNetConfig = .swinLargeDefault) {
         self.config = config

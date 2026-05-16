@@ -1,98 +1,126 @@
 # mlx-swift-BiRefNet
 
 [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) ported to Apple Silicon
-via MLX-Swift. The canonical Swin-Large + ASPP-Deformable variant; loads the
-official `ZhengPeng7/BiRefNet` HuggingFace checkpoint.
+via MLX-Swift. The canonical Swin-Large + ASPP-Deformable variant; loads
+the official `ZhengPeng7/BiRefNet` HuggingFace checkpoint.
 
 ## Status
 
-- Swin-v1 backbone (T/S/B/L) — ported, shape-tested.
-- BiRefNet decoder with `mul_scl_ipt='cat'`, `cxt_num=3`, `dec_ipt_split`,
-  `gdt_convs` sigmoid attention — ported, shape-tested.
-- ASPP-Deformable with a custom **Metal kernel for DCNv2** (modulated
-  deformable conv) — implemented, identity-case parity vs `Conv2d`
-  verified.
-- Weight converter (PyTorch `.safetensors` → MLX `.safetensors`) — implemented.
-- High-level `BiRefNet.segment(image:)` pipeline — implemented.
-- End-to-end inference against the official `ZhengPeng7/BiRefNet`
-  checkpoint — **working**. All 687 converted tensors load with
-  `verify: [.noUnusedKeys]` passing.
-- **Numerical parity vs the official PyTorch reference**: on a 1024×1024
-  image, mean per-pixel abs diff = **0.005**, IoU at threshold 0.5 = **0.9905**
-  (≈99.4% pixel agreement). The remaining drift comes mostly from
-  CoreGraphics vs PIL bilinear resampling in the preprocessor (outside the
-  model itself).
-
-## Benchmarks
-
-Single 1024×1024 forward pass on Apple Silicon (`m-series`, MLX 0.31.3):
-
-| Precision | Cold (1st run, includes Metal JIT) | Warm |
-|-----------|-----------------------------------:|-----:|
-| FP32      | 1.08 s                             | ~0.9 s |
-| FP16      | 0.96 s                             | ~0.9 s |
-
-(Numbers from the CLI: input image preprocess → 1024×1024 model forward →
-sigmoid → bilinear resize to original resolution → grayscale PNG encode.)
+| | |
+|---|---|
+| Correctness | ✅ IoU 0.9905 vs official PyTorch on a 1024×1024 fixture |
+| Public weights | ✅ `ZhengPeng7/BiRefNet` loads with zero unused keys |
+| Performance | ⚠️ 4.66× slower than Torch/MPS at fp16 — see [`PERF_NOTES.md`](PERF_NOTES.md) |
 
 ## Usage
 
-### 1. Convert the checkpoint
-
-The Swift converter accepts a `.safetensors` file with PyTorch layout. If you
-have HF's `pytorch_model.bin` (pickle), convert it first with:
-
-```bash
-python3 - <<'PY'
-import torch, safetensors.torch as st
-sd = torch.load("pytorch_model.bin", map_location="cpu", weights_only=True)
-# Some BiRefNet checkpoints prefix every key with "model." or "module." — strip.
-sd = {k[len(p):] if k.startswith(p) else k for k, _ in sd.items() for p in ["model.", "module."]}
-sd = {k: v.contiguous() for k, v in sd.items()}
-st.save_file(sd, "model.safetensors")
-PY
-```
-
-Then run the Swift converter (transposes Conv2d → NHWC, drops the
-`relative_position_index` buffers, remaps `conv_out1.0.*` → `conv_out1.*`):
-
-```bash
-swift run birefnet-convert model.safetensors birefnet-mlx.safetensors
-```
-
-### 2. Run inference
-
-```bash
-swift run birefnet-cli input.jpg mask.png --weights birefnet-mlx.safetensors --size 1024
-```
-
-For lower memory (and ~2× speedup on Apple Silicon), use float16:
-
-```bash
-swift run birefnet-cli input.jpg mask.png --weights birefnet-mlx.safetensors --fp16
-```
-
-### 3. Library usage
+The package's public entry point is `BiRefNetPipeline`. It mirrors the
+`MoGePipeline` / `DepthAnything3Pipeline` shape used elsewhere in this
+suite of MLX-Swift ports.
 
 ```swift
 import MLXBiRefNet
 import CoreGraphics
 
-let model = BiRefNet()
-try model.loadWeights(url: URL(fileURLWithPath: "birefnet-mlx.safetensors"))
+// One-call factory: weights path → BiRefNetPipeline.
+let pipeline = try MLXBiRefNet.fromPretrained(
+    "/path/to/birefnet-mlx.safetensors",
+    dtype: .float16   // .float32 for matching the Python reference exactly
+)
 
+// CGImage in → BiRefNetPrediction out.
 let cg = loadCGImage(url: URL(fileURLWithPath: "input.jpg"))!
-let mask = try model.segment(cg)
-try saveCGImage(mask, url: URL(fileURLWithPath: "mask.png"))
+let prediction = pipeline(cg)
+
+// Typed accessors:
+let modelResMask  = prediction.mask           // (1, 1024, 1024, 1) — sigmoid mask at model resolution
+let sourceResMask = prediction.maskAtSource   // (1, sourceH, sourceW, 1) — resampled back to input resolution
+let cgMask = try prediction.maskCGImage()     // 8-bit grayscale CGImage
+
+try saveCGImage(cgMask, url: URL(fileURLWithPath: "mask.png"))
 ```
+
+For tight loops (video frames, batched inference), reach for
+`pipeline.preprocess(image)` and `pipeline.predict(tensor)` directly to
+amortise tensor decoding.
+
+### CLI (lower-level)
+
+```bash
+# Convert PyTorch safetensors → MLX safetensors (transpose Conv2d to NHWC,
+# drop deterministic buffers).
+swift run birefnet-convert model.safetensors birefnet-mlx.safetensors
+
+# Run inference on a single image.
+.xcdd/Build/Products/Release/birefnet-cli \
+    input.jpg mask.png \
+    --weights birefnet-mlx.safetensors \
+    --size 1024 --fp16
+```
+
+If you only have the HF `pytorch_model.bin` (pickle), convert it to
+safetensors with the snippet in the *Weight conversion* section below.
+
+### Bare model (lower-level still)
+
+```swift
+let model = BiRefNet()
+try model.loadWeights(url: weightsURL, dtype: .float16, strict: true)
+let logits = model(nhwcInputTensor)     // (1, H, W, 1)
+let mask = sigmoid(logits)
+```
+
+## Benchmarks
+
+Hardware: Apple Silicon `m-series`, macOS 14+, MLX 0.31.3. Measured with
+`Benchmarks/torch_birefnet_bench.py` and `Tools/birefnet-bench/`, both
+mirroring the same protocol (2 warmup + 10 measured iterations, matched
+dtype). See [`Benchmarks/README.md`](Benchmarks/README.md) for reproduction.
+
+| Mode | dtype | Backend | mean_s | median_s | min_s | max_s |
+|---|---|---|---:|---:|---:|---:|
+| inference-only | fp16 | Torch (MPS) | 0.163 | 0.163 | 0.163 | 0.163 |
+| inference-only | fp16 | mlx-swift   | 0.759 | 0.759 | 0.758 | 0.760 |
+| inference-only | fp32 | Torch (MPS) | 0.327 | 0.327 | 0.327 | 0.327 |
+| inference-only | fp32 | mlx-swift   | 0.799 | 0.799 | 0.797 | 0.800 |
+| end-to-end     | fp16 | Torch (MPS) | 0.178 | 0.178 | 0.176 | 0.181 |
+| end-to-end     | fp16 | mlx-swift   | 0.774 | 0.774 | 0.773 | 0.776 |
+| cold model load | fp16 | Torch (MPS) | 0.961 | — | — | — |
+| cold model load | fp16 | mlx-swift  | 0.032 | — | — | — |
+
+Stage breakdown (mlx-swift, fp16): encoder is 0.115 s (15%), decoder is
+0.647 s (85%). The decoder bottleneck is the custom DCNv2 Metal kernel
+(20 forward calls per inference, naive 1-thread-per-output-element layout).
+See [`PERF_NOTES.md`](PERF_NOTES.md) for the localisation, the obvious-wins
+audit, and the recommended fast-mlx-skill follow-up (im2col+GEMM or tiled
+SIMD-group matmul).
+
+## Numerical parity
+
+The end-to-end parity test (`Tests/MLXBiRefNetTests/ParityFixtureTests.swift`)
+runs the pipeline on the same input tensor PyTorch consumed and compares
+element-wise against the fixture in `Tests/Fixtures/`. Tolerances:
+
+| Output | meanAbs tol | maxAbs tol | measured |
+|---|---:|---:|---|
+| `output.mask` (model res, 1024×1024) | 8e-3 | 1.0 | meanAbs=0.00505, maxAbs=0.964 |
+| `output.mask_source` (source res, 1598×1600) | 8e-3 | 1.0 | meanAbs=0.00503, maxAbs=0.943 |
+
+The drift floor (~5e-3 meanAbs) is the *model's* numerical noise; even
+with bit-identical input the Swift port can't match Torch exactly because
+the DCNv2 Metal kernel and `Upsample.linear` are implemented differently
+than `torchvision.ops.deform_conv2d` / `F.interpolate`. Both are
+*correct*, neither is bit-identical. At the user-visible level the mask
+agreement is **IoU 0.9905 at threshold 0.5** (99.43% pixel agreement on
+the bundled cat image).
 
 ## Architecture
 
 ```
-Image (B,H,W,3)
+Image (B, H, W, 3) NHWC
         │
         ▼
-    Swin-v1 (called twice for mul_scl_ipt='cat': full-res + half-res, then concat)
+    Swin-v1-L (called twice for mul_scl_ipt='cat': full-res + half-res, concat)
     └── 4 stages → x1, x2, x3, x4
         │
         ▼
@@ -103,56 +131,107 @@ Image (B,H,W,3)
     ├── stage3: lateral_block4(x3) + upsample(p4) → ipt_blk4 cat → decoder_block3 → gdt_attn3
     ├── stage2: lateral_block3(x2) + upsample(p3) → ipt_blk3 cat → decoder_block2 → gdt_attn2
     ├── stage1: lateral_block2(x1) + upsample(p2) → ipt_blk2 cat → decoder_block1
-    └── upsample to (H,W) → ipt_blk1 cat → conv_out1 (1×1 → 1ch logits)
+    └── upsample to (H, W) → ipt_blk1 cat → conv_out1 (1×1 → 1ch logits)
         │
         ▼
-    sigmoid → resize to original → grayscale mask
+    sigmoid → resize to source → grayscale mask
 ```
 
-Every `BasicDecBlk` has a built-in `ASPPDeformable` attention with 1 + 3
+Every `BasicDecBlk` carries an `ASPPDeformable` attention with 1 + 3
 deformable parallel branches at kernel sizes `[1, 3, 7]`, plus a global
 average pool branch.
 
 ## Custom Metal kernel: DCNv2
 
-The decoder relies on modulated deformable convolution (DCNv2), which has no
-native MLX op. This package ships a `MLXFast.metalKernel` implementation:
-
-```
-Sources/MLXBiRefNet/Modules/DCNv2Kernel.swift
-```
-
-It runs one Metal thread per output element, computing a bilinear-interpolated
-sample at the deformed kernel position for each `(b, h, w, c_out)` and
-weighting it by `2 · sigmoid(modulator_conv(x))`. The identity case
+The decoder relies on modulated deformable convolution (DCNv2), which has
+no native MLX op. This package ships a `MLXFast.metalKernel` implementation
+at `Sources/MLXBiRefNet/Modules/DCNv2Kernel.swift`. It runs one Metal thread
+per output element, computing a bilinear-interpolated sample at the
+deformed kernel position for each `(b, h, w, c_out)` and weighting it by
+`2 · sigmoid(modulator_conv(x))`. The identity case
 (`offset=0, mask=1`) is unit-tested against plain `Conv2d` to within 1e-4.
 
-## Layout & key gotchas
+The kernel is correct but not fast — see PERF_NOTES.md.
 
-- All tensors are **NHWC** in MLX (PyTorch ships NCHW). Conv2d weights
-  transpose `(out, in, kH, kW) → (out, kH, kW, in)` at conversion time.
-- Swin's `relative_position_index` buffers are deterministic from the window
-  size; the Swift module recomputes them locally and the converter drops them.
-- `decoder.conv_out1` is `nn.Sequential(Conv2d)` in PyTorch (one extra
-  `.0.` nesting level); the converter strips it.
+## Weight conversion
+
+The Swift converter (`birefnet-convert`) accepts a `.safetensors` file with
+PyTorch layout. The official `ZhengPeng7/BiRefNet` repo ships
+`model.safetensors` directly (fp16, 444 MB), so no PyTorch is needed.
+
+```bash
+# Download (or huggingface-cli download ZhengPeng7/BiRefNet model.safetensors)
+curl -L -o weights/birefnet-pt.safetensors \
+    https://huggingface.co/ZhengPeng7/BiRefNet/resolve/main/model.safetensors
+
+# Convert: NHWC transpose for Conv2d weights, drop 67 buffer keys
+# (43 BN num_batches_tracked + 24 deterministic relative_position_index).
+.xcdd/Build/Products/Release/birefnet-convert \
+    weights/birefnet-pt.safetensors \
+    weights/birefnet-mlx.safetensors
+```
+
+If your checkpoint is a `pytorch_model.bin` (pickle), convert to safetensors
+first:
+
+```bash
+python3 - <<'PY'
+import torch, safetensors.torch as st
+sd = torch.load("pytorch_model.bin", map_location="cpu", weights_only=True)
+for p in ["model.", "module."]:
+    sd = {(k[len(p):] if k.startswith(p) else k): v for k, v in sd.items()}
+sd = {k: v.contiguous() for k, v in sd.items()}
+st.save_file(sd, "model.safetensors")
+PY
+```
 
 ## Tests
 
 ```bash
+# Pipeline shape + DCN unit tests (no env vars needed).
 xcodebuild -scheme mlx-swift-BiRefNet-Package -destination 'platform=macOS' test
+
+# Real-weights + parity tests (env vars must be prefixed `TEST_RUNNER_`
+# so xcodebuild forwards them to the test runner).
+TEST_RUNNER_BIREFNET_WEIGHTS=$PWD/weights/birefnet-mlx.safetensors \
+TEST_RUNNER_BIREFNET_FIXTURE_DIR=$PWD/Tests/Fixtures \
+TEST_RUNNER_BIREFNET_TEST_IMAGE=$PWD/weights/test.jpg \
+    xcodebuild -scheme mlx-swift-BiRefNet-Package \
+        -destination 'platform=macOS' -derivedDataPath .xcdd test
 ```
 
-Currently covered:
-- DCNv2 kernel parity vs `Conv2d` (identity case).
-- DCNv2 kernel sensitivity to offset (non-zero offset must change the output).
-- Swin-T shape contract on a 224×224 input.
-- End-to-end BiRefNet forward shape contract.
-- Weight loading with `verify: [.noUnusedKeys]` on the official checkpoint
-  (auto-skipped if `weights/birefnet-mlx.safetensors` is absent).
-- Distributional parity: the mask on the bundled test image must be sharply
-  bimodal (≥10% confident foreground, ≥10% confident background, ≤30%
-  mid-band). Locks in qualitative correctness against the official weights.
-- **Numerical parity vs Python**: element-wise comparison of the Swift
-  1024×1024 sigmoid mask against the PyTorch reference (`parity/python-out.npy`)
-  with thresholds `meanAbsDiff < 1e-2` and `IoU(thr=0.5) > 0.98`.
-  Regenerate the reference with `parity/python_infer.py`.
+Test inventory (9 tests):
+
+- `DCNv2Tests` — kernel parity vs `Conv2d` in the identity case
+  (`offset=0, mask=1` ⇒ standard Conv2d); kernel sensitivity to non-zero
+  offset.
+- `MLXBiRefNetTests` — Swin-T shape contract on 224×224 input; full
+  BiRefNet forward shape contract; config arithmetic.
+- `WeightLoadingTests` — `verify: [.noUnusedKeys]` on the converted
+  checkpoint; distributional sanity on a real image (>10% confident
+  foreground, >10% confident background, <30% mid-band).
+- `ParityFixtureTests` — element-wise comparison vs the PyTorch reference
+  in `Tests/Fixtures/birefnet_infer.safetensors`, with `(maxAbs, meanAbs)`
+  tolerances justified in test comments.
+
+## Repo layout
+
+```
+Sources/
+├── MLXBiRefNet/           # the library
+│   ├── BiRefNetConfig.swift
+│   ├── BiRefNet.swift           # top-level Module (bare model)
+│   ├── Pipeline.swift           # BiRefNetPipeline + Prediction + MLXBiRefNet enum
+│   ├── Decoder.swift
+│   ├── Utilities.swift
+│   ├── WeightLoading.swift
+│   ├── Swin/                    # encoder (PatchEmbed, BasicLayer, …)
+│   └── Modules/                 # decoder blocks + DCNv2 Metal kernel
+├── Convert/                # birefnet-convert CLI
+└── BiRefNetCLI/            # birefnet-cli (segment image → PNG mask)
+
+Tools/birefnet-bench/        # birefnet-bench (Swift bench)
+Benchmarks/                  # Python bench + Benchmarks/README.md
+Scripts/                     # generate_parity_fixture.py (Torch → safetensors fixture)
+Tests/                       # XCTest sources + Tests/Fixtures/
+```

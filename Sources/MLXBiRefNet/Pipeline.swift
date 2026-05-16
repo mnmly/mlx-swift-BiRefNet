@@ -1,5 +1,11 @@
-import Foundation
+// High-level pipeline API: CGImage in, mask out.
+//
+// Mirrors the shape of `MoGePipeline` in mlx-swift-MoGe and
+// `DepthAnything3Pipeline` in mlx-swift-da3. Users should reach for this
+// API by default; the bare `BiRefNet` Module is the lower-level escape hatch.
+
 import CoreGraphics
+import Foundation
 import ImageIO
 import MLX
 
@@ -11,12 +17,20 @@ import MLX
     public typealias PlatformImage = NSImage
 #endif
 
-/// ImageNet normalization used by every BiRefNet training recipe.
+// MARK: - Normalisation
+
+/// ImageNet normalisation used by every BiRefNet training recipe.
 public struct ImageNorm: Sendable {
     public let mean: (Float, Float, Float)
     public let std: (Float, Float, Float)
-    public static let imageNet = ImageNorm(mean: (0.485, 0.456, 0.406),
-                                            std:  (0.229, 0.224, 0.225))
+    public init(mean: (Float, Float, Float), std: (Float, Float, Float)) {
+        self.mean = mean
+        self.std = std
+    }
+    public static let imageNet = ImageNorm(
+        mean: (0.485, 0.456, 0.406),
+        std:  (0.229, 0.224, 0.225)
+    )
 }
 
 public enum BiRefNetPipelineError: Error {
@@ -24,48 +38,200 @@ public enum BiRefNetPipelineError: Error {
     case maskRenderFailed
 }
 
-extension BiRefNet {
+// MARK: - Prediction
 
-    /// Run end-to-end segmentation on a `CGImage`.
+public struct BiRefNetPrediction {
+    public let outputs: [String: MLXArray]
+    public let sourceHeight: Int
+    public let sourceWidth: Int
+
+    public init(outputs: [String: MLXArray], sourceHeight: Int, sourceWidth: Int) {
+        self.outputs = outputs
+        self.sourceHeight = sourceHeight
+        self.sourceWidth = sourceWidth
+    }
+
+    /// Sigmoid mask at the model's working resolution (e.g. 1024×1024),
+    /// shape `(1, H, W, 1)`.
+    public var mask: MLXArray? { outputs["mask"] }
+
+    /// Sigmoid mask resampled back to the source image resolution,
+    /// shape `(1, sourceHeight, sourceWidth, 1)`.
+    public var maskAtSource: MLXArray? { outputs["mask_source"] }
+
+    /// Render the source-resolution mask to an 8-bit grayscale `CGImage`.
+    /// White = foreground, black = background.
+    public func maskCGImage() throws -> CGImage {
+        guard let m = maskAtSource else { throw BiRefNetPipelineError.maskRenderFailed }
+        return try BiRefNetPipeline.renderGrayscale(mask: m)
+    }
+}
+
+// MARK: - Pipeline
+
+public struct BiRefNetPipeline {
+    public let model: BiRefNet
+    public let dtype: DType
+    public let inputSize: (width: Int, height: Int)
+    public let norm: ImageNorm
+
+    public init(
+        model: BiRefNet,
+        dtype: DType = .float16,
+        inputSize: (width: Int, height: Int) = (1024, 1024),
+        norm: ImageNorm = .imageNet
+    ) {
+        self.model = model
+        self.dtype = dtype
+        self.inputSize = inputSize
+        self.norm = norm
+    }
+
+    /// CGImage → row-major NHWC float tensor, normalised with `norm`, cast
+    /// to `self.dtype` so the matmul chain stays at the configured precision
+    /// (otherwise MLX promotes everything to f32 when activations and weights
+    /// disagree).
+    public func preprocess(_ image: CGImage) -> MLXArray {
+        let raw = BiRefNetPipeline.cgImageToNHWC(
+            image, targetW: inputSize.width, targetH: inputSize.height, norm: norm)
+        return dtype == .float32 ? raw : raw.asType(dtype)
+    }
+
+    /// Run the model on a preprocessed `(1, H, W, 3)` tensor and return a
+    /// dictionary `{"mask": sigmoid output @ model resolution}`. Forces
+    /// `eval` so the user can time the call meaningfully.
+    public func predict(_ input: MLXArray) -> [String: MLXArray] {
+        var logits = model(input)
+        logits = sigmoid(logits)
+        eval(logits)
+        return ["mask": logits]
+    }
+
+    /// One-call convenience: CGImage → `BiRefNetPrediction`. The prediction
+    /// always carries both the model-resolution mask (`mask`) and the
+    /// source-resolution mask (`mask_source`).
+    public func callAsFunction(_ image: CGImage) -> BiRefNetPrediction {
+        let input = preprocess(image)
+        var outputs = predict(input)
+        if let m = outputs["mask"] {
+            let resized = bilinearResize(m, image.height, image.width)
+            eval(resized)
+            outputs["mask_source"] = resized
+        }
+        return BiRefNetPrediction(
+            outputs: outputs,
+            sourceHeight: image.height,
+            sourceWidth: image.width
+        )
+    }
+}
+
+// MARK: - Loading
+
+extension BiRefNetPipeline {
+
+    /// Load a converted `.safetensors` weights file (produced by
+    /// `birefnet-convert`) plus a default-config `BiRefNet`.
     ///
     /// - Parameters:
-    ///   - image: input image (any size).
-    ///   - inputSize: model input resolution (width, height). Defaults to
-    ///                `(1024, 1024)`, matching the released checkpoint.
-    /// - Returns: a grayscale `CGImage` mask the same size as the input image,
-    ///            with foreground = white (255) and background = black (0).
+    ///   - path: path to either the weights file directly, or a directory
+    ///           containing `model.safetensors`.
+    ///   - dtype: working precision; defaults to `.float16` (the right
+    ///            default for an attention/conv-heavy model on Apple
+    ///            Silicon — see fast-mlx skill notes).
+    public static func fromPretrained(
+        _ path: String,
+        dtype: DType = .float16,
+        config: BiRefNetConfig = .swinLargeDefault
+    ) throws -> BiRefNetPipeline {
+        let raw = URL(fileURLWithPath: path)
+        let weightsURL: URL
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: raw.path, isDirectory: &isDir)
+        if isDir.boolValue {
+            weightsURL = raw.appendingPathComponent("model.safetensors")
+        } else {
+            weightsURL = raw
+        }
+
+        let model = BiRefNet(config: config)
+        try model.loadWeights(url: weightsURL, dtype: dtype, strict: true)
+        return BiRefNetPipeline(model: model, dtype: dtype,
+                                 inputSize: config.inputSize)
+    }
+
+    public static func fromPretrained(
+        url: URL,
+        dtype: DType = .float16,
+        config: BiRefNetConfig = .swinLargeDefault
+    ) throws -> BiRefNetPipeline {
+        try fromPretrained(url.path, dtype: dtype, config: config)
+    }
+}
+
+// MARK: - Top-level convenience
+
+public enum MLXBiRefNet {
+    public static func fromPretrained(
+        _ path: String,
+        dtype: DType = .float16
+    ) throws -> BiRefNetPipeline {
+        try BiRefNetPipeline.fromPretrained(path, dtype: dtype)
+    }
+}
+
+// MARK: - Convenience: bare-model `segment(image:)`
+
+extension BiRefNet {
+
+    /// Convenience wrapper that builds a one-shot pipeline and segments a
+    /// single `CGImage`. Use ``BiRefNetPipeline`` directly if you're going
+    /// to make many calls — preprocessing parameters and dtype are configured
+    /// once on the pipeline, not on every call.
     public func segment(
         _ image: CGImage,
         inputSize: (width: Int, height: Int) = (1024, 1024),
-        norm: ImageNorm = .imageNet
+        norm: ImageNorm = .imageNet,
+        dtype: DType = .float32
     ) throws -> CGImage {
-        let inputArray = try Self.preprocess(
-            image: image, targetW: inputSize.width, targetH: inputSize.height, norm: norm)
-
-        var logits = self(inputArray)        // (1, H, W, 1)
-        logits = sigmoid(logits)             // probabilities [0,1]
-        // Resize back to the original image resolution.
-        let mask = bilinearResize(logits, image.height, image.width)
-        eval(mask)
-
-        return try Self.renderGrayscale(mask: mask)
+        let pipeline = BiRefNetPipeline(
+            model: self, dtype: dtype,
+            inputSize: inputSize, norm: norm)
+        let pred = pipeline(image)
+        return try pred.maskCGImage()
     }
 
-    /// `image` → NHWC float MLXArray normalised by ImageNet stats.
+    // Back-compat: a few tests + the CLI call these directly. They stay as
+    // pass-throughs to the pipeline's implementation.
     public static func preprocess(
         image: CGImage, targetW: Int, targetH: Int, norm: ImageNorm
     ) throws -> MLXArray {
-        guard let pixels = resizeToRGBPixels(image: image, width: targetW, height: targetH) else {
-            throw BiRefNetPipelineError.invalidImage
-        }
+        BiRefNetPipeline.cgImageToNHWC(image, targetW: targetW, targetH: targetH, norm: norm)
+    }
 
-        let count = targetW * targetH * 3
-        var floats = [Float](repeating: 0, count: count)
+    public static func renderGrayscale(mask: MLXArray) throws -> CGImage {
+        try BiRefNetPipeline.renderGrayscale(mask: mask)
+    }
+}
+
+// MARK: - Bitmap helpers
+
+extension BiRefNetPipeline {
+
+    /// CGImage → row-major NHWC float32 tensor, ImageNet-normalised, at
+    /// `(targetW, targetH)`. The tensor stays in float32; the pipeline casts
+    /// to `dtype` separately so test code can ask for an unquantised version.
+    static func cgImageToNHWC(
+        _ image: CGImage, targetW: Int, targetH: Int, norm: ImageNorm
+    ) -> MLXArray {
+        let pixels = resizeToRGBPixels(image: image, width: targetW, height: targetH) ?? []
+        precondition(pixels.count == targetW * targetH * 3,
+                     "preprocess: failed to extract \(targetW)x\(targetH) RGB pixels")
+
+        var floats = [Float](repeating: 0, count: pixels.count)
         let m = (norm.mean.0, norm.mean.1, norm.mean.2)
-        let s = (norm.std.0,  norm.std.1,  norm.std.2)
-        let invS = (1.0 / s.0, 1.0 / s.1, 1.0 / s.2)
+        let invS = (1.0 / norm.std.0, 1.0 / norm.std.1, 1.0 / norm.std.2)
         let inv255: Float = 1.0 / 255.0
-
         for i in 0..<(targetW * targetH) {
             let r = Float(pixels[i * 3 + 0]) * inv255
             let g = Float(pixels[i * 3 + 1]) * inv255
@@ -74,12 +240,11 @@ extension BiRefNet {
             floats[i * 3 + 1] = (g - m.1) * invS.1
             floats[i * 3 + 2] = (b - m.2) * invS.2
         }
-
         return MLXArray(floats, [1, targetH, targetW, 3])
     }
 
-    /// (B=1, H, W, 1) float in [0,1] → grayscale CGImage.
-    public static func renderGrayscale(mask: MLXArray) throws -> CGImage {
+    /// `(1, H, W, 1)` float in `[0, 1]` → 8-bit grayscale `CGImage`.
+    static func renderGrayscale(mask: MLXArray) throws -> CGImage {
         precondition(mask.ndim == 4 && mask.dim(0) == 1 && mask.dim(3) == 1)
         let H = mask.dim(1)
         let W = mask.dim(2)
@@ -100,17 +265,14 @@ extension BiRefNet {
                 bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
                 provider: provider, decode: nil, shouldInterpolate: false,
                 intent: .defaultIntent)
-        else {
-            throw BiRefNetPipelineError.maskRenderFailed
-        }
+        else { throw BiRefNetPipelineError.maskRenderFailed }
         return img
     }
 
-    /// Resize CGImage to the requested `(width, height)` and extract a flat
-    /// row-major RGB byte buffer (3 channels, no alpha). Uses CoreGraphics
-    /// bilinear (`.high` quality) — close enough to PIL bilinear for natural
-    /// images; if you need bit-exact PIL parity, drop in the PIL resampler
-    /// from `MLXDINOv3/ImageProcessor.swift`.
+    /// CoreGraphics bilinear resize → tightly-packed RGB bytes. CoreGraphics
+    /// uses a different bilinear kernel than PIL; if you need bit-exact
+    /// parity with the Python reference, drop in the PIL resampler from
+    /// `MLXDINOv3/ImageProcessor.swift`.
     static func resizeToRGBPixels(image: CGImage, width: Int, height: Int) -> [UInt8]? {
         let cs = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue
@@ -133,8 +295,8 @@ extension BiRefNet {
     }
 }
 
-/// Helpers for loading and saving CGImages without dragging in the full
-/// platform image type. Use `loadCGImage(url:)` in CLIs and tests.
+// MARK: - I/O helpers
+
 public func loadCGImage(url: URL) -> CGImage? {
     guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
           let img = CGImageSourceCreateImageAtIndex(src, 0, nil)

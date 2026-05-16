@@ -15,10 +15,9 @@ weights/*.safetensors
 weights/*.png
 weights/test.jpg
 
-# Python parity reference artefacts (regenerate with parity/python_infer.py)
-parity/*.npy
-parity/*.bin
-parity/*.png
+# Parity fixture: regenerate via `python Scripts/generate_parity_fixture.py`.
+# Bundled JSON metadata is fine to track; the 27 MB safetensors is not.
+Tests/Fixtures/*.safetensors
 
 # Editor scratch
 .vscode/
