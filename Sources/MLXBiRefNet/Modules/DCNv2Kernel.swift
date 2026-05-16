@@ -1,134 +1,136 @@
-// Modulated deformable convolution (DCNv2) — forward-only Metal kernel.
+// Modulated deformable convolution (DCNv2) — forward-only.
 //
 // PORT FROM: torchvision.ops.deform_conv2d (used in
 //            BiRefNet's models/modules/deform_conv.py::DeformableConv2d).
 //
-// Inputs are NHWC (MLX Conv2d layout). All tensors are float32 (cast at load
-// time by the weight converter). Stride and dilation are hard-coded to 1 to
-// match every BiRefNet call site.
+// IMPLEMENTATION (decomposed for performance — see PERF_NOTES.md for the
+// history of the previous all-in-one kernel and why it was slow):
 //
-// One thread per output element `(b, h, w, c_out)`:
+// The DCN math factors as:
 //
-//     acc = 0
-//     top_y = h - PAD
-//     top_x = w - PAD
-//     for ky, kx in kernel:
-//         dy = offset[b, h, w, 2*(ky*KW+kx) + 0]
-//         dx = offset[b, h, w, 2*(ky*KW+kx) + 1]
-//         m  = mask  [b, h, w,    ky*KW+kx]      // already 2 * sigmoid(modulator_conv)
-//         (sy, sx) = (top_y + ky + dy, top_x + kx + dx)
-//         for ci in 0..<Cin:
-//             v = bilinear_sample(input[b], sy, sx, ci)
-//             acc += weight[c_out, ky, kx, ci] * v * m
-//     output[b, h, w, c_out] = acc
+//     y[b, h, w, co] = Σ_k Σ_ci  W[co, k, ci] · (m[b,h,w,k] · sample(in, k, ci))
+//                    = (gathered · W^T)[b, h, w, co]
+//
+// where `gathered[b, h, w, k, ci] = m[b,h,w,k] · bilinear_sample(in, dy_k, dx_k, ci)`
+// only depends on the input + offset + mask (not the weight), and is shared
+// across all Cout output channels.
+//
+// We compute it in two passes:
+//
+//   1. Custom Metal kernel: pure bilinear gather + modulator multiply, one
+//      thread per `(b, h, w, k, ci)`. Output shape `(B, H·W, K·Cin)`.
+//   2. MLX matmul against the flattened weight `(Cout, K·Cin)`. This hits the
+//      MPSGraph fp16 fast path, which is ~10× faster than a hand-rolled
+//      multiply-accumulate in a custom kernel.
+//
+// Inputs / outputs are NHWC (MLX Conv2d layout). Stride and dilation are
+// hard-coded to 1 to match every BiRefNet call site.
 
 import Foundation
 import MLX
 import MLXFast
 
-/// Source of the forward-only DCNv2 kernel. Template params: `KH`, `KW`, `PAD`.
-private let dcnv2ForwardSource = """
+// MARK: - Bilinear gather kernel
+
+/// Source of the bilinear-gather kernel. Template params: `KH`, `KW`, `PAD`.
+///
+/// Each thread handles ONE element of the output `(B, H, W, K, Cin)` tensor,
+/// where `K = KH·KW`. The thread:
+///
+/// 1. Decodes `(b, h, w, k, ci)` from its flat index.
+/// 2. Looks up `(dy, dx) = offset[b, h, w, 2k:2k+2]` and `m = mask[b, h, w, k]`.
+/// 3. Bilinear-samples `input[b, ?, ?, ci]` at the deformed position.
+/// 4. Writes `m · sample` to `output[b, h, w, k, ci]`.
+///
+/// The mask multiplication is fused into the gather so the matmul that
+/// follows can be a plain GEMM without an extra elementwise step.
+private let bilinearGatherSource = """
     uint elem = thread_position_in_grid.x;
 
     int B    = input_shape[0];
-    int H    = input_shape[1];
-    int W    = input_shape[2];
+    int Hi   = input_shape[1];
+    int Wi   = input_shape[2];
     int Cin  = input_shape[3];
-    int Cout = weight_shape[0];
 
-    int total = B * H * W * Cout;
+    // The output tensor shape is (B, H, W, K, Cin). Since the bilinear gather
+    // operates at the same spatial resolution as the input (stride=1), the
+    // output H/W equals input H/W. We encode K as a template constant.
+    int K = KH * KW;
+    int total = B * Hi * Wi * K * Cin;
     if ((int)elem >= total) return;
 
-    int co =  (int)elem        % Cout;
-    int wo = ((int)elem / Cout) % W;
-    int ho = ((int)elem / (Cout * W)) % H;
-    int b  =  (int)elem / (Cout * W * H);
+    int ci   =  (int)elem        % Cin;
+    int k    = ((int)elem / Cin) % K;
+    int wo   = ((int)elem / (Cin * K)) % Wi;
+    int ho   = ((int)elem / (Cin * K * Wi)) % Hi;
+    int b    =  (int)elem / (Cin * K * Wi * Hi);
 
-    int top_y = ho - PAD;
-    int top_x = wo - PAD;
+    int ky = k / KW;
+    int kx = k % KW;
 
-    int offsetPxStride = 2 * KH * KW;
-    int maskPxStride   =     KH * KW;
-    int offsetBase = ((b * H + ho) * W + wo) * offsetPxStride;
-    int maskBase   = ((b * H + ho) * W + wo) * maskPxStride;
+    // Sample location (input-space, before clipping).
+    int offsetBase = ((b * Hi + ho) * Wi + wo) * (2 * K) + 2 * k;
+    int maskBase   = ((b * Hi + ho) * Wi + wo) * K + k;
+    float dy = (float) offset[offsetBase + 0];
+    float dx = (float) offset[offsetBase + 1];
+    float m  = (float) mask  [maskBase];
 
-    float acc = 0.0;
+    float sy = float(ho - PAD + ky) + dy;
+    float sx = float(wo - PAD + kx) + dx;
 
-    for (int ky = 0; ky < KH; ++ky) {
-        for (int kx = 0; kx < KW; ++kx) {
-            int kidx = ky * KW + kx;
-            float dy = (float) offset[offsetBase + 2 * kidx + 0];
-            float dx = (float) offset[offsetBase + 2 * kidx + 1];
-            float m  = (float) mask  [maskBase   +     kidx    ];
+    int y0 = (int) floor(sy);
+    int x0 = (int) floor(sx);
+    int y1 = y0 + 1;
+    int x1 = x0 + 1;
 
-            float sy = float(top_y + ky) + dy;
-            float sx = float(top_x + kx) + dx;
+    float wy1 = sy - float(y0);
+    float wx1 = sx - float(x0);
+    float wy0 = 1.0 - wy1;
+    float wx0 = 1.0 - wx1;
 
-            int y0 = (int) floor(sy);
-            int x0 = (int) floor(sx);
-            int y1 = y0 + 1;
-            int x1 = x0 + 1;
+    float c00 = wy0 * wx0;
+    float c01 = wy0 * wx1;
+    float c10 = wy1 * wx0;
+    float c11 = wy1 * wx1;
 
-            float wy1 = sy - float(y0);
-            float wx1 = sx - float(x0);
-            float wy0 = 1.0 - wy1;
-            float wx0 = 1.0 - wx1;
+    bool inY0 = (y0 >= 0 && y0 < Hi);
+    bool inY1 = (y1 >= 0 && y1 < Hi);
+    bool inX0 = (x0 >= 0 && x0 < Wi);
+    bool inX1 = (x1 >= 0 && x1 < Wi);
 
-            float c00 = wy0 * wx0;
-            float c01 = wy0 * wx1;
-            float c10 = wy1 * wx0;
-            float c11 = wy1 * wx1;
+    int rowStride   = Wi * Cin;
+    int batchStride = Hi * rowStride;
+    int base = b * batchStride;
 
-            bool inY0 = (y0 >= 0 && y0 < H);
-            bool inY1 = (y1 >= 0 && y1 < H);
-            bool inX0 = (x0 >= 0 && x0 < W);
-            bool inX1 = (x1 >= 0 && x1 < W);
+    float s = 0.0;
+    if (inY0 && inX0) s += c00 * (float) input[base + y0 * rowStride + x0 * Cin + ci];
+    if (inY0 && inX1) s += c01 * (float) input[base + y0 * rowStride + x1 * Cin + ci];
+    if (inY1 && inX0) s += c10 * (float) input[base + y1 * rowStride + x0 * Cin + ci];
+    if (inY1 && inX1) s += c11 * (float) input[base + y1 * rowStride + x1 * Cin + ci];
 
-            int rowStride = W * Cin;
-            int batchStride = H * rowStride;
-            int row00 = b * batchStride + y0 * rowStride + x0 * Cin;
-            int row01 = b * batchStride + y0 * rowStride + x1 * Cin;
-            int row10 = b * batchStride + y1 * rowStride + x0 * Cin;
-            int row11 = b * batchStride + y1 * rowStride + x1 * Cin;
-
-            int wBase = ((co * KH + ky) * KW + kx) * Cin;
-
-            float local_acc = 0.0;
-            for (int ci = 0; ci < Cin; ++ci) {
-                float s = 0.0;
-                if (inY0 && inX0) s += c00 * (float) input[row00 + ci];
-                if (inY0 && inX1) s += c01 * (float) input[row01 + ci];
-                if (inY1 && inX0) s += c10 * (float) input[row10 + ci];
-                if (inY1 && inX1) s += c11 * (float) input[row11 + ci];
-                local_acc += s * (float) weight[wBase + ci];
-            }
-            acc += local_acc * m;
-        }
-    }
-
-    output[elem] = acc;
+    output[elem] = s * m;
     """
 
-/// Compiled kernel reference (lazily). MLXFast handles caching of the
-/// per-template-arg specialisations internally.
-nonisolated(unsafe) private let dcnv2ForwardKernel: MLXFast.MLXFastKernel = {
+nonisolated(unsafe) private let bilinearGatherKernel: MLXFast.MLXFastKernel = {
     MLXFast.metalKernel(
-        name: "dcnv2_forward",
-        inputNames: ["input", "offset", "mask", "weight"],
+        name: "dcnv2_bilinear_gather",
+        inputNames: ["input", "offset", "mask"],
         outputNames: ["output"],
-        source: dcnv2ForwardSource
+        source: bilinearGatherSource
     )
 }()
+
+// MARK: - Public DCN forward
 
 /// Forward modulated-deformable-conv. Inputs are NHWC float arrays.
 ///
 /// - Parameters:
 ///   - input:    `(B, H, W, Cin)`
-///   - offset:   `(B, H, W, 2 * kH * kW)`
-///   - mask:     `(B, H, W,     kH * kW)`  — already `2 * sigmoid(modulator)`
-///   - weight:   `(Cout, kH, kW, Cin)`
+///   - offset:   `(B, H, W, 2 · kH · kW)`
+///   - mask:     `(B, H, W,      kH · kW)`  — already `2 · sigmoid(modulator)`
+///   - weight:   `(Cout, kH, kW, Cin)`        — same layout as `MLXNN.Conv2d`
 ///   - kernelSize: `(kH, kW)`
-///   - padding:  symmetric padding applied around the spatial dims
+///   - padding:  symmetric padding around the spatial dims.
 /// - Returns: `(B, H, W, Cout)` with the same dtype as `input`.
 public func deformConv2dForward(
     input: MLXArray,
@@ -142,27 +144,43 @@ public func deformConv2dForward(
     precondition(offset.ndim == 4)
     precondition(mask.ndim == 4)
     precondition(weight.ndim == 4)
+
     let B = input.dim(0)
     let H = input.dim(1)
     let W = input.dim(2)
+    let Cin = input.dim(3)
     let Cout = weight.dim(0)
-    let total = B * H * W * Cout
+    let kH = kernelSize.0
+    let kW = kernelSize.1
+    let K = kH * kW
 
-    // Cap thread group at 256, the typical max for compute kernels.
-    let threadsPerGroup = min(256, total)
-    let gridSize = ((total + threadsPerGroup - 1) / threadsPerGroup) * threadsPerGroup
+    // ── Step 1: bilinear gather + modulator fuse ────────────────────────
+    // Output: (B, H, W, K, Cin), flat-indexed as one buffer.
+    let gatherTotal = B * H * W * K * Cin
+    let threadsPerGroup = min(256, gatherTotal)
+    let gridSize = ((gatherTotal + threadsPerGroup - 1) / threadsPerGroup) * threadsPerGroup
 
-    let outs = dcnv2ForwardKernel(
-        [input, offset, mask, weight],
+    let gatherOut = bilinearGatherKernel(
+        [input, offset, mask],
         template: [
-            ("KH", kernelSize.0),
-            ("KW", kernelSize.1),
+            ("KH", kH),
+            ("KW", kW),
             ("PAD", padding),
         ],
         grid: (gridSize, 1, 1),
         threadGroup: (threadsPerGroup, 1, 1),
-        outputShapes: [[B, H, W, Cout]],
+        outputShapes: [[B, H, W, K, Cin]],
         outputDTypes: [input.dtype]
-    )
-    return outs[0]
+    )[0]
+
+    // Reshape to (B·H·W, K·Cin) for the GEMM.
+    let gatheredMat = gatherOut.reshaped([B * H * W, K * Cin])
+
+    // ── Step 2: matmul (MPSGraph-backed fp16 fast path) ─────────────────
+    // weight: (Cout, kH, kW, Cin) → (Cout, K · Cin), then transpose for
+    //   `gathered · W^T` form.
+    let weightFlat = weight.reshaped([Cout, K * Cin]).transposed(1, 0)
+    let outFlat = gatheredMat.matmul(weightFlat)   // (B·H·W, Cout)
+
+    return outFlat.reshaped([B, H, W, Cout])
 }

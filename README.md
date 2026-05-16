@@ -10,7 +10,8 @@ the official `ZhengPeng7/BiRefNet` HuggingFace checkpoint.
 |---|---|
 | Correctness | ✅ IoU 0.9905 vs official PyTorch on a 1024×1024 fixture |
 | Public weights | ✅ `ZhengPeng7/BiRefNet` loads with zero unused keys |
-| Performance | ⚠️ 4.66× slower than Torch/MPS at fp16 — see [`PERF_NOTES.md`](PERF_NOTES.md) |
+| Performance (fp32) | ✅ **0.94× of Torch/MPS** (faster than Torch) |
+| Performance (fp16) | ⚠️ 1.64× slower than Torch/MPS — see [`PERF_NOTES.md`](PERF_NOTES.md) |
 
 ## Usage
 
@@ -80,20 +81,20 @@ dtype). See [`Benchmarks/README.md`](Benchmarks/README.md) for reproduction.
 | Mode | dtype | Backend | mean_s | median_s | min_s | max_s |
 |---|---|---|---:|---:|---:|---:|
 | inference-only | fp16 | Torch (MPS) | 0.163 | 0.163 | 0.163 | 0.163 |
-| inference-only | fp16 | mlx-swift   | 0.759 | 0.759 | 0.758 | 0.760 |
+| inference-only | fp16 | mlx-swift   | **0.268** | 0.269 | 0.268 | 0.269 |
 | inference-only | fp32 | Torch (MPS) | 0.327 | 0.327 | 0.327 | 0.327 |
-| inference-only | fp32 | mlx-swift   | 0.799 | 0.799 | 0.797 | 0.800 |
+| inference-only | fp32 | mlx-swift   | **0.306** | 0.306 | 0.305 | 0.308 |
 | end-to-end     | fp16 | Torch (MPS) | 0.178 | 0.178 | 0.176 | 0.181 |
-| end-to-end     | fp16 | mlx-swift   | 0.774 | 0.774 | 0.773 | 0.776 |
+| end-to-end     | fp16 | mlx-swift   | **0.284** | 0.284 | 0.283 | 0.287 |
 | cold model load | fp16 | Torch (MPS) | 0.961 | — | — | — |
-| cold model load | fp16 | mlx-swift  | 0.032 | — | — | — |
+| cold model load | fp16 | mlx-swift  | 0.036 | — | — | — |
 
-Stage breakdown (mlx-swift, fp16): encoder is 0.115 s (15%), decoder is
-0.647 s (85%). The decoder bottleneck is the custom DCNv2 Metal kernel
-(20 forward calls per inference, naive 1-thread-per-output-element layout).
-See [`PERF_NOTES.md`](PERF_NOTES.md) for the localisation, the obvious-wins
-audit, and the recommended fast-mlx-skill follow-up (im2col+GEMM or tiled
-SIMD-group matmul).
+Stage breakdown (mlx-swift, fp16): encoder is 0.115 s (43%), decoder is
+0.155 s (57%). The decoder bottleneck (custom DCNv2 kernel) was rewritten
+as `bilinear-gather + MPSGraph fp16 matmul`, which dropped the decoder
+share from 0.647 s → 0.155 s (**4.2× faster**) and brought total
+inference within 1.2× of Torch at fp32 and 1.64× at fp16. See
+[`PERF_NOTES.md`](PERF_NOTES.md) for the optimisation history.
 
 ## Numerical parity
 
