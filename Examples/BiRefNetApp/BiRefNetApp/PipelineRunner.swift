@@ -7,8 +7,8 @@
 //  variant + dtype hasn't changed), download/convert progress, and the
 //  rendered cutout image for the UI.
 
-import AppKit
 import Combine
+import CoreGraphics
 import Foundation
 import MLX
 import MLXBiRefNet
@@ -32,11 +32,15 @@ final class PipelineRunner: ObservableObject {
     }
     @Published var inputSize: Int = BiRefNetVariant.default.defaultSize.width
     @Published var imageURL: URL?
+    /// Eagerly-loaded image bytes. The picker grabs these while it still
+    /// holds the security-scoped URL; we decode from memory at inference
+    /// time so file-backed CGImages never lazy-load after the scope is gone.
+    @Published var pickedImageData: Data?
 
     // MARK: - Output state
 
-    @Published var originalImage: NSImage?
-    @Published var cutoutImage: NSImage?
+    @Published var originalImage: CGImage?
+    @Published var cutoutImage: CGImage?
     @Published var inferenceSeconds: Double?
 
     // MARK: - Progress state
@@ -63,7 +67,7 @@ final class PipelineRunner: ObservableObject {
     /// render cutout. Updates `@Published` state along the way.
     func run() async {
         guard !isRunning else { return }
-        guard let imageURL else {
+        guard let data = pickedImageData else {
             status = "Select an image first."
             return
         }
@@ -73,7 +77,7 @@ final class PipelineRunner: ObservableObject {
         do {
             let weightsURL = try await ensureWeights()
             let pipeline = try await loadPipeline(weightsURL: weightsURL)
-            try await runInference(pipeline: pipeline, imageURL: imageURL)
+            try await runInference(pipeline: pipeline, imageData: data)
 
             status = String(format: "Done in %.2f s.", inferenceSeconds ?? 0)
             progress = 0
@@ -129,20 +133,25 @@ final class PipelineRunner: ObservableObject {
         return pipeline
     }
 
-    private func runInference(pipeline: BiRefNetPipeline, imageURL: URL) async throws {
+    private func runInference(pipeline: BiRefNetPipeline, imageData: Data) async throws {
         status = "Running inference…"
         progress = 0.98
 
-        guard let cgOriginal = loadCGImage(url: imageURL) else {
+        // Decode from in-memory Data so the resulting CGImage owns its pixels
+        // and never lazy-reads the original file (which the OS may have
+        // already revoked our security-scoped access to).
+        guard let src = CGImageSourceCreateWithData(imageData as CFData, nil),
+              let cgOriginal = CGImageSourceCreateImageAtIndex(
+                src, 0,
+                [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else {
             throw NSError(domain: "BiRefNetApp", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Failed to load image."])
+                          userInfo: [NSLocalizedDescriptionKey: "Failed to decode image."])
         }
 
         // Show original immediately while we run inference.
         await MainActor.run {
-            originalImage = NSImage(cgImage: cgOriginal,
-                                    size: NSSize(width: cgOriginal.width,
-                                                 height: cgOriginal.height))
+            originalImage = cgOriginal
             cutoutImage = nil
         }
 
@@ -164,9 +173,7 @@ final class PipelineRunner: ObservableObject {
             return (cutoutCG, elapsed)
         }.value
 
-        cutoutImage = NSImage(cgImage: cutout.0,
-                              size: NSSize(width: cutout.0.width,
-                                           height: cutout.0.height))
+        cutoutImage = cutout.0
         inferenceSeconds = cutout.1
     }
 

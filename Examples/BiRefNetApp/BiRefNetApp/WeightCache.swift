@@ -35,9 +35,13 @@ public final class WeightCache {
     public let hubRoot: URL
 
     public init() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        self.hubRoot = home
+        #if os(macOS)
+        let base = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache", isDirectory: true)
+        #else
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        #endif
+        self.hubRoot = base
             .appendingPathComponent("huggingface", isDirectory: true)
             .appendingPathComponent("hub", isDirectory: true)
     }

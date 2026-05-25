@@ -6,7 +6,8 @@
 //  picker, dtype, size, Run). Right column: image comparison with a
 //  draggable slider revealing the cutout over the original.
 
-import AppKit
+import CoreGraphics
+import ImageIO
 import MLX
 import SwiftUI
 import UniformTypeIdentifiers
@@ -14,8 +15,22 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var runner = PipelineRunner()
     @State private var sliderPosition: CGFloat = 0.5
+    @State private var showImporter = false
 
     var body: some View {
+        platformSplit
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [.image, .png, .jpeg, .heic, .tiff, .webP],
+                allowsMultipleSelection: false
+            ) { result in
+                handlePickResult(result)
+            }
+    }
+
+    @ViewBuilder
+    private var platformSplit: some View {
+        #if os(macOS)
         HSplitView {
             controls
                 .frame(minWidth: 320, idealWidth: 360, maxWidth: 420)
@@ -25,6 +40,20 @@ struct ContentView: View {
                 .padding()
         }
         .frame(minWidth: 880, minHeight: 560)
+        #else
+        // On iPhone/iPad, stack vertically so controls + output both fit the
+        // narrow screen. ScrollView wraps the whole thing so the keyboard
+        // and tall control stack never clip the output.
+        ScrollView {
+            VStack(spacing: 12) {
+                output
+                    .frame(minHeight: 320)
+                Divider()
+                controls
+            }
+            .padding()
+        }
+        #endif
     }
 
     // MARK: - Controls
@@ -96,7 +125,7 @@ struct ContentView: View {
                             .truncationMode(.middle)
                             .foregroundStyle(runner.imageURL == nil ? .secondary : .primary)
                         Spacer()
-                        Button("Choose…") { pickImage() }
+                        Button("Choose…") { showImporter = true }
                     }
                 }
                 .padding(.vertical, 4)
@@ -144,7 +173,7 @@ struct ContentView: View {
                     position: $sliderPosition
                 )
             } else if let original = runner.originalImage {
-                Image(nsImage: original)
+                Image(decorative: original, scale: 1)
                     .resizable()
                     .scaledToFit()
                     .background(checkerboard)
@@ -175,18 +204,21 @@ struct ContentView: View {
 
     // MARK: - File picker
 
-    private func pickImage() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.image, .png, .jpeg, .heic, .tiff, .webP]
-        if panel.runModal() == .OK, let url = panel.url {
-            runner.imageURL = url
-            if let img = NSImage(contentsOf: url) {
-                runner.originalImage = img
-                runner.cutoutImage = nil
-            }
+    private func handlePickResult(_ result: Result<[URL], Error>) {
+        guard case let .success(urls) = result, let url = urls.first else { return }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        // Read the bytes eagerly while we hold the security scope. CGImage
+        // backed by a file URL lazy-loads pixels and will fail later if the
+        // scope is gone; decoding from in-memory Data sidesteps that entirely.
+        guard let data = try? Data(contentsOf: url) else { return }
+        runner.imageURL = url
+        runner.pickedImageData = data
+        if let src = CGImageSourceCreateWithData(data as CFData, nil),
+           let img = CGImageSourceCreateImageAtIndex(src, 0,
+                        [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+            runner.originalImage = img
+            runner.cutoutImage = nil
         }
     }
 }
@@ -199,8 +231,8 @@ struct ContentView: View {
 /// overlay `Rectangle` at the top of the ZStack so the hit-test doesn't
 /// get swallowed by the scaled-to-fit Images underneath.
 struct ComparisonSliderView: View {
-    let original: NSImage
-    let cutout: NSImage
+    let original: CGImage
+    let cutout: CGImage
     @Binding var position: CGFloat   // 0…1 across width
 
     var body: some View {
@@ -216,7 +248,7 @@ struct ComparisonSliderView: View {
                     .frame(width: w, height: h)
 
                 // 2. ORIGINAL — visible on the LEFT of the slider only.
-                Image(nsImage: original)
+                Image(decorative: original, scale: 1)
                     .resizable()
                     .scaledToFit()
                     .frame(width: w, height: h)
@@ -229,7 +261,7 @@ struct ComparisonSliderView: View {
                 //    cutout has alpha; transparent pixels reveal the
                 //    checkerboard underneath so the user sees the actual
                 //    background-removal result.
-                Image(nsImage: cutout)
+                Image(decorative: cutout, scale: 1)
                     .resizable()
                     .scaledToFit()
                     .frame(width: w, height: h)
